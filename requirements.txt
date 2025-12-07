@@ -1,0 +1,433 @@
+import discord
+from discord.ext import commands
+import asyncio
+from discord.ui import Button, View
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+TOKEN = ""
+PREFIX = "+"
+ID_ROLE_STAFF = 1446056720978935939  # Remplace par ton ID de rôle staff
+
+intents = discord.Intents.all()
+
+# ============================================================
+# BOT
+# ============================================================
+class TicketBot(commands.Bot):
+    async def setup_hook(self):
+        # Ajouter toutes les vues persistantes
+        self.add_view(BoutonTicket())
+        self.add_view(BoutonFermerTicket())
+        self.add_view(VuePaiement())
+        self.add_view(VuePayé())
+
+bot = TicketBot(command_prefix=PREFIX, intents=intents)
+
+MENTION_ROLE_STAFF = f"<@&{ID_ROLE_STAFF}>"
+
+# Suivi des tickets en cours
+tickets_en_cours = {}
+
+# ============================================================
+# FONCTIONS UTILITAIRES
+# ============================================================
+def est_positif(msg):
+    positifs = ["oui", "ouais", "yep", "ok", "y"]
+    return any(msg.startswith(p) for p in positifs)
+
+def est_negatif(msg):
+    negatifs = ["non", "nop", "n"]
+    return any(msg.startswith(p) for p in negatifs)
+
+# ============================================================
+# ÉVÉNEMENTS
+# ============================================================
+@bot.event
+async def on_ready():
+    print(f"✔ Connecté en tant que {bot.user}")
+    print("✔ Vues persistantes chargées")
+
+# ============================================================
+# VUES / BOUTONS
+# ============================================================
+class BoutonTicket(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="🎫 Ouvrir un ticket VIP", style=discord.ButtonStyle.green, custom_id="ouvrir_ticket")
+    async def ouvrir_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = interaction.guild
+        role_staff = guild.get_role(ID_ROLE_STAFF)
+
+        nom_channel = f"ticket-{interaction.user.name}".lower()
+
+        if discord.utils.get(guild.channels, name=nom_channel):
+            return await interaction.response.send_message("❌ Vous avez déjà un ticket ouvert.", ephemeral=True)
+
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(read_messages=False),
+            interaction.user: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+            role_staff: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+        }
+
+        channel_ticket = await guild.create_text_channel(nom_channel, overwrites=overwrites)
+
+        embed_fermer = discord.Embed(
+            title="🔒 Ticket ouvert",
+            description="Appuyez sur ❌ pour fermer le ticket.",
+            color=0xe74c3c
+        )
+        await channel_ticket.send(embed=embed_fermer, view=BoutonFermerTicket())
+        await channel_ticket.send(f"Bonjour {interaction.user.mention}, êtes-vous intéressé par le **VIP** ?")
+
+        tickets_en_cours[channel_ticket.id] = "ATTENTE_VIP"
+
+        # Logs
+        channel_logs = discord.utils.get(guild.channels, name="🎟️・ticket-logs")
+        if channel_logs:
+            await channel_logs.send(f"🟢 Ticket ouvert par {interaction.user.mention} → {channel_ticket.mention}")
+
+        await interaction.response.send_message(f"🎟️ Votre ticket a été créé : {channel_ticket.mention}", ephemeral=True)
+
+
+class BoutonFermerTicket(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Fermer", emoji="❌", style=discord.ButtonStyle.red, custom_id="fermer_ticket")
+    async def fermer_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        channel = interaction.channel
+        channel_logs = discord.utils.get(channel.guild.channels, name="🎟️・ticket-logs")
+
+        if channel_logs:
+            await channel_logs.send(f"🔴 Ticket fermé par {interaction.user.mention} → {channel.name}")
+
+        await interaction.response.send_message("🔒 Fermeture du ticket dans 3 secondes…", ephemeral=True)
+        await asyncio.sleep(3)
+
+        try:
+            await channel.delete()
+        except:
+            pass
+
+# --- Vue des boutons de paiement ---
+class VuePaiement(View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.add_item(Button(label="💳 PayPal", style=discord.ButtonStyle.primary, url="https://paypal.me/Novaxco"))
+        self.add_item(Button(label="💰 Crypto", style=discord.ButtonStyle.primary, custom_id="crypto"))
+        self.add_item(Button(label="🌐 Site web", style=discord.ButtonStyle.primary, url="https://rebrand.ly/tanaflix"))
+
+# --- Vue bouton payé ---
+class VuePayé(View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.add_item(Button(label="✅ Paiement effectué", style=discord.ButtonStyle.success, custom_id="payé"))
+
+# ============================================================
+# COMMANDES
+# ============================================================
+class VueChoixPaiement(View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.add_item(Button(label="💳 PayPal", style=discord.ButtonStyle.primary, custom_id="paypal"))
+        self.add_item(Button(label="🌐 Site web", style=discord.ButtonStyle.primary, custom_id="site"))
+        self.add_item(Button(label="💰 Crypto", style=discord.ButtonStyle.primary, custom_id="crypto"))
+
+# ================= COMMANDE +VENDRE =================
+bot.remove_command("vendre")  # supprime l'ancienne commande si existante
+@bot.command()
+async def vendre(ctx):
+    embed = discord.Embed(
+        title="🛒 Offre VIP",
+        description="Cliquez sur le bouton ci-dessous pour choisir l'offre VIP.",
+        color=discord.Color.blue()
+    )
+    view = View()
+    view.add_item(Button(label="💎 VIP", style=discord.ButtonStyle.primary, custom_id="vip"))
+    await ctx.send(embed=embed, view=view)
+
+# ================= GESTION DES INTERACTIONS =================
+@bot.event
+async def on_interaction(interaction: discord.Interaction):
+    if not interaction.type == discord.InteractionType.component:
+        return
+
+    custom_id = interaction.data.get("custom_id")
+    guild = interaction.guild
+    role_staff = guild.get_role(ID_ROLE_STAFF)
+    user = interaction.user
+
+    # --- Bouton VIP ---
+    if custom_id == "vip":
+        embed = discord.Embed(
+            title="💰 Choisissez votre méthode de paiement",
+            description=(
+                "Sélectionnez une méthode de paiement :\n"
+                "- 💳 PayPal → 10€\n"
+                "- 🌐 Site web → 1,14€\n"
+                "- 💰 Crypto → 15€"
+            ),
+            color=discord.Color.blue()
+        )
+        view = VueChoixPaiement()
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+    # --- PayPal ---
+    elif custom_id == "paypal":
+        embed = discord.Embed(
+            title="💳 PayPal - 10€",
+            description=(
+                "1️⃣ Cliquez sur le bouton ci-dessous pour payer via PayPal\n"
+                "2️⃣ Choisissez l'option **Friends & Family**\n"
+                "3️⃣ Dans la **note du paiement**, mettez **uniquement votre pseudo Discord**\n"
+                "4️⃣ Après le paiement, cliquez sur **✅ Paiement effectué**."
+            ),
+            color=discord.Color.green()
+        )
+        view = View()
+        view.add_item(Button(label="💳 Payer via PayPal", style=discord.ButtonStyle.link, url="https://paypal.me/Novaxco"))
+        view.add_item(Button(label="✅ Paiement effectué", style=discord.ButtonStyle.success, custom_id="payé"))
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+    # --- Site web ---
+    elif custom_id == "site":
+        embed = discord.Embed(
+            title="🌐 Site web - 1,14€",
+            description=(
+                "1️⃣ Cliquez sur le bouton ci-dessous pour payer sur le site\n"
+                "2️⃣ Suivez les instructions pour compléter le paiement\n"
+                "3️⃣ Après paiement, cliquez sur **✅ Paiement effectué**."
+            ),
+            color=discord.Color.blue()
+        )
+        view = View()
+        view.add_item(Button(label="🌐 Payer sur le site", style=discord.ButtonStyle.link, url="https://rebrand.ly/tanaflix"))
+        view.add_item(Button(label="✅ Paiement effectué", style=discord.ButtonStyle.success, custom_id="payé"))
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+    # --- Crypto ---
+    elif custom_id == "crypto":
+        await interaction.response.send_message(
+            f"💰 Veuillez ouvrir un ticket pour payer avec crypto (15€).\n{MENTION_ROLE_STAFF}",
+            ephemeral=True
+        )
+
+    # --- Paiement effectué ---
+    elif custom_id == "payé":
+        embed = discord.Embed(
+            title="⏳ Paiement en cours",
+            description=f"{user.mention}, votre paiement est en cours de vérification par un administrateur.",
+            color=discord.Color.orange()
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+        log_channel = discord.utils.get(guild.channels, name="payment-logs")
+        if log_channel:
+            await log_channel.send(f"{role_staff.mention} {user.mention} a cliqué sur ✅ Paiement effectué, vérification nécessaire.")
+
+# ============================================================
+# GESTION DES MESSAGES DES TICKETS
+# ============================================================
+@bot.event
+async def on_message(message):
+    if message.author == bot.user:
+        return
+
+    channel = message.channel
+    user = message.author
+    msg = message.content.lower()
+
+    if not isinstance(channel, discord.TextChannel) or not channel.name.startswith("ticket-"):
+        return await bot.process_commands(message)
+
+    if channel.id not in tickets_en_cours:
+        tickets_en_cours[channel.id] = "ATTENTE_VIP"
+
+    etat = tickets_en_cours[channel.id]
+
+    # ÉTAPE 1: Question VIP
+    if etat == "ATTENTE_VIP":
+        if est_positif(msg):
+            tickets_en_cours[channel.id] = "ATTENTE_PAIEMENT"
+            await channel.send(f"""
+Voici nos offres **VIP** :
+
+💳 **Site web**: 1,14€ à vie  
+🅿️ **PayPal**: 12€ à vie  
+🪙 **Crypto**: 12€ à vie  
+💵 **Paysafecard**: 10€ à vie  
+
+Répondez avec **site web**, **paypal**, **crypto**, ou **paysafecard**.  
+{user.mention}
+""")
+        elif est_negatif(msg):
+            await channel.send(f"Compris, fermeture du ticket {user.mention} 👋")
+            await asyncio.sleep(2)
+            return await channel.delete()
+        else:
+            await channel.send(f"Merci de répondre par **oui** ou **non** {user.mention} 😊")
+
+    # ÉTAPE 2: Choix du paiement
+    elif etat == "ATTENTE_PAIEMENT":
+        if "site" in msg:
+            tickets_en_cours[channel.id] = "ATTENTE_PREUVE"
+            await channel.send("Voici le lien pour payer :\n👉 https://rebrand.ly/tanaflix\nEnvoyez une capture d'écran une fois fait 📸")
+
+        elif "paypal" in msg:
+            tickets_en_cours[channel.id] = "ATTENTE_PREUVE"
+            await channel.send("Lien PayPal :\n👉 https://paypal.me/Novaxco\nEnvoyez une capture d'écran du paiement 📸")
+
+        elif "crypto" in msg or "paysafecard" in msg:
+            tickets_en_cours[channel.id] = "ATTENTE_STAFF"
+            await channel.send(f"{MENTION_ROLE_STAFF} Un membre du staff vérifiera ce paiement.")
+
+        else:
+            await channel.send("Méthode inconnue 😅 Répondez par : **site web**, **paypal**, **crypto**, ou **paysafecard**.")
+
+    # ÉTAPE 3: Vérification de preuve
+    elif etat == "ATTENTE_PREUVE":
+        if message.attachments:
+            role_staff = message.guild.get_role(ID_ROLE_STAFF)
+            await channel.send(f"{role_staff.mention} {user.mention} a envoyé une capture d'écran pour vérification.")
+        else:
+            await channel.send(f"Merci d'envoyer une **capture d'écran** du paiement {user.mention} 📸")
+
+    await bot.process_commands(message)
+
+# ============================================================
+# COMMANDES NSFW
+# ============================================================
+@bot.command()
+@commands.has_permissions(manage_channels=True)
+async def nsfw(ctx):
+    channel = ctx.channel
+
+    if channel.is_nsfw():
+        await ctx.send("❌ Ce channel est déjà NSFW.")
+        return
+
+    try:
+        await channel.edit(nsfw=True)
+        await ctx.send("✅ Ce channel a été défini comme NSFW.")
+    except discord.Forbidden:
+        await ctx.send("❌ Je n'ai pas la permission de modifier ce channel.")
+    except Exception as e:
+        await ctx.send(f"❌ Une erreur est survenue : {e}")
+
+@bot.command()
+@commands.has_permissions(manage_channels=True)
+async def nsfw_categorie(ctx):
+    category = ctx.channel.category
+
+    if not category:
+        await ctx.send("❌ Ce channel n'est pas dans une catégorie.")
+        return
+
+    modif_channels = []
+    echec_channels = []
+
+    for channel in category.channels:
+        if isinstance(channel, discord.TextChannel):
+            try:
+                if not channel.is_nsfw():
+                    await channel.edit(nsfw=True)
+                    modif_channels.append(channel.name)
+            except discord.Forbidden:
+                echec_channels.append(channel.name)
+            except Exception as e:
+                echec_channels.append(f"{channel.name} ({e})")
+
+    message = ""
+    if modif_channels:
+        message += f"✅ Les channels suivants ont été définis en NSFW :\n" + "\n".join(modif_channels) + "\n"
+    if echec_channels:
+        message += f"❌ Échec pour les channels :\n" + "\n".join(echec_channels)
+
+    await ctx.send(message)
+
+
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def set(ctx):
+    guild = ctx.guild
+
+    # Vérifie si les salons existent déjà
+    if discord.utils.get(guild.channels, name="🎫-ticket"):
+        await ctx.send("❌ Le salon ticket existe déjà.")
+        return
+    if discord.utils.get(guild.channels, name="🎟️-ticket-logs"):
+        await ctx.send("❌ Le salon de logs existe déjà.")
+        return
+
+    # Permissions pour le salon ticket
+    overwrites_ticket = {
+        guild.default_role: discord.PermissionOverwrite(read_messages=True, send_messages=False),
+        guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+        guild.get_role(ID_ROLE_STAFF): discord.PermissionOverwrite(read_messages=True, send_messages=True),
+    }
+
+    # Création du salon ticket
+    ticket_channel = await guild.create_text_channel(
+        "🎫・ticket",
+        overwrites=overwrites_ticket,
+        topic="Cliquez sur le bouton pour ouvrir un ticket VIP"
+    )
+
+    # Création du salon logs
+    overwrites_logs = {
+        guild.default_role: discord.PermissionOverwrite(read_messages=False),
+        guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+        guild.get_role(ID_ROLE_STAFF): discord.PermissionOverwrite(read_messages=True, send_messages=True),
+    }
+
+    log_channel = await guild.create_text_channel(
+        "🎟️・ticket-logs",
+        overwrites=overwrites_logs,
+        topic="Logs des tickets VIP"
+    )
+
+    # Envoi du message avec le bouton pour ouvrir un ticket
+    embed = discord.Embed(
+        title="🎫 Ouvrir un ticket VIP",
+        description="Cliquez sur le bouton ci-dessous pour créer votre ticket.",
+        color=discord.Color.green()
+    )
+    await ticket_channel.send(embed=embed, view=BoutonTicket())
+
+    await ctx.send(f"✅ Salons créés : {ticket_channel.mention} et {log_channel.mention}")
+
+class TicketBot(commands.Bot):
+    async def setup_hook(self):
+        # Ajouter la vue persistante
+        self.add_view(BoutonTicket())  # <--- Persistance après redémarrage
+
+
+
+# ================= COMMANDE +CLEAR =================
+@bot.command()
+@commands.has_permissions(manage_messages=True)
+async def clear(ctx, amount: int = 5):
+    """Supprime un nombre de messages spécifié (défaut 5)."""
+    if amount < 1:
+        await ctx.send("❌ Vous devez spécifier un nombre supérieur à 0.")
+        return
+    deleted = await ctx.channel.purge(limit=amount)
+    await ctx.send(f"✅ {len(deleted)} messages supprimés.", delete_after=3)
+
+# ================= COMMANDE +SAY =================
+@bot.command()
+@commands.has_permissions(send_messages=True)
+async def say(ctx, *, message):
+    """Le bot répète le message fourni."""
+    await ctx.message.delete()  # Supprime le message de l'utilisateur
+    await ctx.send(message)
+
+
+
+# ============================================================
+# LANCEMENT DU BOT
+# ============================================================
+bot.run(TOKEN)
